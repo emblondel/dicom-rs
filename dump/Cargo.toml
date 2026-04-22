@@ -23,7 +23,15 @@ required-features = ["cli"]
 [features]
 default = ["cli", "sop-class"]
 sop-class = ["dicom-dictionary-std/sop-class"]
-cli = ["clap", "dicom-transfer-syntax-registry/inventory-registry"]
+# The cli feature enables the binary and its two concurrency back-ends.
+cli = [
+    "dep:clap",
+    "dicom-transfer-syntax-registry/inventory-registry",
+    "dep:tokio",   # async I/O (I/O-bound)
+    "dep:rayon",   # work-stealing thread pool (CPU-bound)
+]
+# Enable Parquet output format (adds heavy Arrow/Parquet deps)
+parquet-output = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema"]
 
 [dependencies]
 snafu = "0.8"
@@ -37,3 +45,11 @@ dicom-dictionary-std = { path = "../dictionary-std/", version = "0.9" }
 owo-colors = { version = "4.0.0-rc.1", features = ["supports-colors"] }
 serde_json = "1.0.108"
 terminal_size = "0.4.0"
+# CPU-bound parallel parsing (enabled via `cli` feature)
+rayon = { version = "1", optional = true }
+# Async file I/O for I/O-bound workloads (enabled via `cli` feature)
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "sync", "io-util", "macros"], optional = true }
+# Parquet output (feature-gated)
+parquet = { version = "53", features = ["arrow"], optional = true }
+arrow-array = { version = "53", optional = true }
+arrow-schema = { version = "53", optional = true }

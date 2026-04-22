@@ -1,6 +1,23 @@
 #![allow(clippy::derive_partial_eq_without_eq)]
 //! DICOM data dumping library
 //!
+//! # Parallel batch processing
+//!
+//! For processing many files in parallel, use [`dump_file_to_buf`] to render
+//! each file into an in-memory `Vec<u8>` on a worker thread, then write the
+//! collected buffers to the final destination under a lock or in order.
+//!
+//! ```no_run
+//! use std::io::Write as _;
+//! use dicom_object::open_file;
+//! use dicom_dump::{DumpOptions, dump_file_to_buf};
+//!
+//! let obj = open_file("file.dcm")?;
+//! let buf = dump_file_to_buf(&DumpOptions::new(), &obj)?;
+//! std::io::stdout().write_all(&buf)?;
+//! # Result::<(), Box<dyn std::error::Error>>::Ok(())
+//! ```
+//!
 //! This is a helper library
 //! for dumping the contents of DICOM objects and elements
 //! in a human readable way.
@@ -71,6 +88,17 @@ pub enum DumpFormat {
     /// DICOM part 18 chapter F JSON format,
     /// provided via [`dicom_json`]
     Json,
+    /// Newline-delimited JSON (one JSON object per file).
+    ///
+    /// Each line is a self-contained JSON document compatible with
+    /// DICOM part 18 chapter F.  Useful for streaming or piping to
+    /// tools such as `jq --slurp`.
+    Ndjson,
+    /// Apache Parquet columnar file.
+    ///
+    /// Requires the `parquet-output` cargo feature.
+    /// Output must be directed to a file via `--output-file`.
+    Parquet,
 }
 
 /// Options and flags to configure how to dump a DICOM file or object.
@@ -238,7 +266,21 @@ impl DumpOptions {
             }
             DumpFormat::Json => {
                 let json_obj = DicomJson::from(obj);
-                serde_json::to_writer_pretty(stdout(), &json_obj)?;
+                serde_json::to_writer_pretty(&mut to, &json_obj)?;
+                Ok(())
+            }
+            DumpFormat::Ndjson => {
+                let json_obj = DicomJson::from(obj);
+                serde_json::to_writer(&mut to, &json_obj)?;
+                writeln!(to)?;
+                Ok(())
+            }
+            // Parquet is handled at the batch level in main.rs; single-file
+            // text fallback so the library does not panic.
+            DumpFormat::Parquet => {
+                meta_dump(&mut to, meta, if no_limit { u32::MAX } else { width })?;
+                writeln!(to, "{:-<58}", "")?;
+                dump(&mut to, obj, width, 0, no_text_limit, no_limit)?;
                 Ok(())
             }
         }
@@ -272,12 +314,12 @@ impl DumpOptions {
         D: DataDictionary,
     {
         match self.format {
-            DumpFormat::Text => {
+            DumpFormat::Text | DumpFormat::Parquet => {
                 match (self.color, to_stdout) {
-                    (ColorMode::Never, _) => colored::control::set_override(false),
-                    (ColorMode::Always, _) => colored::control::set_override(true),
-                    (ColorMode::Auto, false) => colored::control::set_override(false),
-                    (ColorMode::Auto, true) => colored::control::unset_override(),
+                    (ColorMode::Never, _) => owo_colors::set_override(false),
+                    (ColorMode::Always, _) => owo_colors::set_override(true),
+                    (ColorMode::Auto, false) => owo_colors::set_override(false),
+                    (ColorMode::Auto, true) => owo_colors::unset_override(),
                 }
 
                 let width = determine_width(self.width);
@@ -294,7 +336,13 @@ impl DumpOptions {
             }
             DumpFormat::Json => {
                 let json_obj = DicomJson::from(obj);
-                serde_json::to_writer_pretty(to, &json_obj)?;
+                serde_json::to_writer_pretty(&mut to, &json_obj)?;
+                Ok(())
+            }
+            DumpFormat::Ndjson => {
+                let json_obj = DicomJson::from(obj);
+                serde_json::to_writer(&mut to, &json_obj)?;
+                writeln!(to)?;
                 Ok(())
             }
         }
@@ -447,6 +495,196 @@ where
     D: DataDictionary,
 {
     DumpOptions::new().dump_object_to(to, obj)
+}
+
+/// Render a DICOM file into an in-memory buffer using the given options.
+///
+/// This is the building block for parallel batch processing: call this on
+/// each worker thread, then write the resulting `Vec<u8>` to the shared
+/// output destination under a lock or in collected order.
+pub fn dump_file_to_buf<D>(
+    options: &DumpOptions,
+    obj: &FileDicomObject<InMemDicomObject<D>>,
+) -> IoResult<Vec<u8>>
+where
+    D: DataDictionary,
+{
+    let mut buf = Vec::new();
+    options.dump_file_to(&mut buf, obj)?;
+    Ok(buf)
+}
+
+#[cfg(feature = "parquet-output")]
+pub mod parquet_output {
+    //! Parquet output support for batches of DICOM files.
+    //!
+    //! Accumulate records with [`ParquetAccumulator`], then call
+    //! [`ParquetAccumulator::write`] to flush the columnar file.
+
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use dicom_core::dictionary::DataDictionary;
+    use dicom_dictionary_std::tags;
+    use dicom_json::DicomJson;
+    use dicom_object::mem::InMemDicomObject;
+    use dicom_object::{DicomObject, FileDicomObject};
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Compression;
+    use parquet::file::properties::WriterProperties;
+    use std::io::{Result as IoResult, Write};
+    use std::sync::Arc;
+
+    /// Schema for the Parquet output: key DICOM identifiers + full metadata JSON.
+    pub fn dicom_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("source_file", DataType::Utf8, false),
+            Field::new("sop_class_uid", DataType::Utf8, true),
+            Field::new("sop_instance_uid", DataType::Utf8, true),
+            Field::new("transfer_syntax", DataType::Utf8, true),
+            Field::new("patient_id", DataType::Utf8, true),
+            Field::new("patient_name", DataType::Utf8, true),
+            Field::new("study_date", DataType::Utf8, true),
+            Field::new("study_instance_uid", DataType::Utf8, true),
+            Field::new("series_instance_uid", DataType::Utf8, true),
+            Field::new("modality", DataType::Utf8, true),
+            Field::new("metadata_json", DataType::Utf8, true),
+        ]))
+    }
+
+    /// A single DICOM file's extracted metadata row.
+    #[derive(Debug, Default)]
+    pub struct DicomRecord {
+        pub source_file: String,
+        pub sop_class_uid: Option<String>,
+        pub sop_instance_uid: Option<String>,
+        pub transfer_syntax: Option<String>,
+        pub patient_id: Option<String>,
+        pub patient_name: Option<String>,
+        pub study_date: Option<String>,
+        pub study_instance_uid: Option<String>,
+        pub series_instance_uid: Option<String>,
+        pub modality: Option<String>,
+        pub metadata_json: Option<String>,
+    }
+
+    impl DicomRecord {
+        pub fn from_file<D>(
+            source_file: String,
+            obj: &FileDicomObject<InMemDicomObject<D>>,
+        ) -> Self
+        where
+            D: DataDictionary + Clone,
+        {
+            let meta = obj.meta();
+            let sop_class_uid = Some(meta.media_storage_sop_class_uid.trim_end_matches(|c: char| c.is_whitespace() || c == '\0').to_string());
+            let sop_instance_uid = Some(meta.media_storage_sop_instance_uid.trim_end_matches(|c: char| c.is_whitespace() || c == '\0').to_string());
+            let transfer_syntax = Some(meta.transfer_syntax.trim_end_matches(|c: char| c.is_whitespace() || c == '\0').to_string());
+
+            let str_tag = |tag| -> Option<String> {
+                obj.element(tag)
+                    .ok()
+                    .and_then(|e| e.value().to_str().ok())
+                    .map(|s: std::borrow::Cow<'_, str>| s.trim_end().to_string())
+            };
+
+            let patient_id = str_tag(tags::PATIENT_ID);
+            let patient_name = str_tag(tags::PATIENT_NAME);
+            let study_date = str_tag(tags::STUDY_DATE);
+            let study_instance_uid = str_tag(tags::STUDY_INSTANCE_UID);
+            let series_instance_uid = str_tag(tags::SERIES_INSTANCE_UID);
+            let modality = str_tag(tags::MODALITY);
+
+            let metadata_json = serde_json::to_string(&DicomJson::from(obj)).ok();
+
+            DicomRecord {
+                source_file,
+                sop_class_uid,
+                sop_instance_uid,
+                transfer_syntax,
+                patient_id,
+                patient_name,
+                study_date,
+                study_instance_uid,
+                series_instance_uid,
+                modality,
+                metadata_json,
+            }
+        }
+    }
+
+    /// Collects [`DicomRecord`]s and writes them as a single Parquet file.
+    #[derive(Default)]
+    pub struct ParquetAccumulator {
+        records: Vec<DicomRecord>,
+    }
+
+    impl ParquetAccumulator {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn push(&mut self, record: DicomRecord) {
+            self.records.push(record);
+        }
+
+        /// Write all accumulated records to `writer` as a Parquet file.
+        pub fn write<W: Write + Send>(self, writer: W) -> IoResult<()> {
+            let schema = dicom_schema();
+            let props = WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .build();
+            let mut arrow_writer =
+                ArrowWriter::try_new(writer, schema.clone(), Some(props))
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+            macro_rules! col_str {
+                ($field:ident) => {
+                    Arc::new(StringArray::from(
+                        self.records
+                            .iter()
+                            .map(|r| r.$field.as_deref())
+                            .collect::<Vec<_>>(),
+                    )) as ArrayRef
+                };
+            }
+            macro_rules! col_string {
+                ($field:ident) => {
+                    Arc::new(StringArray::from(
+                        self.records
+                            .iter()
+                            .map(|r| r.$field.as_str())
+                            .collect::<Vec<_>>(),
+                    )) as ArrayRef
+                };
+            }
+
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    col_string!(source_file),
+                    col_str!(sop_class_uid),
+                    col_str!(sop_instance_uid),
+                    col_str!(transfer_syntax),
+                    col_str!(patient_id),
+                    col_str!(patient_name),
+                    col_str!(study_date),
+                    col_str!(study_instance_uid),
+                    col_str!(series_instance_uid),
+                    col_str!(modality),
+                    col_str!(metadata_json),
+                ],
+            )
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+            arrow_writer
+                .write(&batch)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            arrow_writer
+                .close()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            Ok(())
+        }
+    }
 }
 
 #[inline]
